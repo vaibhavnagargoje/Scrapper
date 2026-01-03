@@ -7,13 +7,14 @@ import base64
 import time
 import os
 import random
+import json
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 from captcha_resolver import solve_captcha_from_base64
 
 # ================= CONFIGURATION =================
 
-# 1. Survey Numbers to process
-SURVEY_NUMBERS_LIST = [101]  # Test with one first
+# 1. Survey Numbers to zero
+SURVEY_NUMBERS_LIST = [294,293,292,291,290,289,288,287,286,285,284,283,282,281,280,279,278,277,276,275,274,273,272,271,270,269,268,267,266,265,264,263,262,261,260,259,258,257,256,255,254,253,252,251,250,249,248,247,246,245,244,243,242,241,240,239,238,237,236,235,234,233,232,231,230,229,228,227,226,225,224,223,222,221,220,219,218,217,216,215,214,213,212,211,210,209,208,207,206,205,204,203,202,201,200,199,198,197,196,195,194,193,192,191,190,189,188,187,186,185,184,183,182,181,180,179,178,177,176,175,174,173,172,171,170,169,168,167,166,165,164,163,162,161,160,159,158,157,156,155,154,153,152,151,150,149,148,147,146,145,144,143,142,141,140,139,138,137,136,135,134,133,132,131,130,129,128,127,126,125,124,123,122,121,120,119,118,117,116,115,114,113,112,111,110,109,108,107,106,105,104,103,102,101,100,99,98,97,96,95,94,93,92,91,90,89,88,87,86,85,84,83,82,81,80,79,78,77,76,75,74,73,72,71,70,69,68,67,66,65,64,63,62,61,60,59,58,57,56,55,54,53,52,51,50,49,48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33,32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0]  # Add more survey numbers as needed till 0
 
 # 2. Pool of 50 random mobile numbers
 MOBILE_NUMBERS_POOL = [
@@ -41,15 +42,66 @@ OUTPUT_FOLDER = "7_12_Records"
 PAGE_URL = "https://bhulekh.mahabhumi.gov.in/"
 
 # 6. Max CAPTCHA retry attempts
-MAX_CAPTCHA_RETRIES = 5
+MAX_CAPTCHA_RETRIES = 10
 
 # 7. Headless mode (required for PDF)
 HEADLESS_MODE = True
+
+# 8. Progress file (to resume on crash)
+PROGRESS_FILE = "progress.json"
+
+# 9. Network retry settings
+MAX_NETWORK_RETRIES = 5
+NETWORK_RETRY_DELAY = 10  # seconds
 
 # =================================================
 
 def get_random_mobile():
     return random.choice(MOBILE_NUMBERS_POOL)
+
+
+def save_progress(survey_no, sub_index=0):
+    """Save current progress to file."""
+    progress = {"survey_no": survey_no, "sub_index": sub_index}
+    with open(PROGRESS_FILE, "w") as f:
+        json.dump(progress, f)
+
+
+def load_progress():
+    """Load progress from file. Returns (survey_no, sub_index) or (None, 0)."""
+    if os.path.exists(PROGRESS_FILE):
+        try:
+            with open(PROGRESS_FILE, "r") as f:
+                progress = json.load(f)
+                return progress.get("survey_no"), progress.get("sub_index", 0)
+        except:
+            pass
+    return None, 0
+
+
+def clear_progress():
+    """Clear progress file after successful completion."""
+    if os.path.exists(PROGRESS_FILE):
+        os.remove(PROGRESS_FILE)
+
+
+def safe_goto(page, url, max_retries=MAX_NETWORK_RETRIES):
+    """Navigate to URL with retry on network errors."""
+    for attempt in range(max_retries):
+        try:
+            page.goto(url, timeout=90000)
+            return True
+        except Exception as e:
+            error_msg = str(e).lower()
+            if "net::err" in error_msg or "network" in error_msg or "timeout" in error_msg:
+                print(f"   Network error (attempt {attempt + 1}/{max_retries}): {e}")
+                if attempt < max_retries - 1:
+                    print(f"   Waiting {NETWORK_RETRY_DELAY}s before retry...")
+                    time.sleep(NETWORK_RETRY_DELAY)
+                continue
+            else:
+                raise e
+    return False
 
 
 def wait_for_dropdown(page, selector, timeout=30000):
@@ -182,8 +234,10 @@ def save_as_pdf(page, filename):
 def process_single_subsurvey(page, survey_no, sub_value, sub_text):
     """Process a single sub-survey with fresh page load."""
     
-    # Navigate fresh from scratch
-    page.goto(PAGE_URL, timeout=90000)
+    # Navigate fresh from scratch with retry
+    if not safe_goto(page, PAGE_URL):
+        print("   Failed to load page after retries")
+        return False
     
     if not select_location(page):
         return False
@@ -227,7 +281,8 @@ def process_single_subsurvey(page, survey_no, sub_value, sub_text):
             return True
         
         # Failed - reload from scratch and try again
-        page.goto(PAGE_URL, timeout=90000)
+        if not safe_goto(page, PAGE_URL):
+            return False
         if not select_location(page):
             return False
         
@@ -254,7 +309,14 @@ def process_single_subsurvey(page, survey_no, sub_value, sub_text):
 
 
 def run():
-    """Main function."""
+    """Main function with resume capability."""
+    # Load progress if exists
+    resume_survey, resume_sub_idx = load_progress()
+    if resume_survey is not None:
+        print(f"Resuming from survey {resume_survey}, sub-index {resume_sub_idx}")
+    
+    skip_until_survey = resume_survey
+    
     with sync_playwright() as p:
         # Headless mode required for PDF
         browser = p.chromium.launch(headless=HEADLESS_MODE)
@@ -265,66 +327,112 @@ def run():
         print("Starting...")
         
         for survey_no in SURVEY_NUMBERS_LIST:
+            # Skip surveys until we reach the resume point
+            if skip_until_survey is not None:
+                if survey_no != skip_until_survey:
+                    continue
+                else:
+                    skip_until_survey = None  # Found resume point, process from here
+            
             print(f"\nProcessing Survey: {survey_no}")
             
-            # First, get list of all sub-surveys
-            page.goto(PAGE_URL, timeout=90000)
-            
-            if not select_location(page):
-                print("Failed to select location.")
-                continue
-            
-            page.fill("#ContentPlaceHolder1_txtcsno", str(survey_no))
-            page.click("#ContentPlaceHolder1_btnsearchfind")
+            # Save progress at start of each survey
+            save_progress(survey_no, 0)
             
             try:
-                page.wait_for_function(
-                    """() => {
-                        const el = document.querySelector('#ContentPlaceHolder1_ddlsurveyno');
-                        return el && el.options && el.options.length > 1;
-                    }""",
-                    timeout=15000
-                )
-            except:
-                print(f"   No results for {survey_no}")
-                continue
-            
-            time.sleep(1)
-            
-            # Get all options
-            dropdown = page.locator("#ContentPlaceHolder1_ddlsurveyno")
-            options_count = dropdown.locator("option").count()
-            
-            all_options = []
-            for i in range(options_count):
-                text = dropdown.locator("option").nth(i).text_content().strip()
-                value = dropdown.locator("option").nth(i).get_attribute("value")
-                if value and value != "--" and "निवडा" not in value:
-                    all_options.append({"text": text, "value": value})
-            
-            print(f"   Found {len(all_options)} sub-surveys")
-            
-            # Process each sub-survey with fresh page load
-            for idx, sub in enumerate(all_options):
-                sub_text = sub['text']
-                sub_value = sub['value']
-                print(f"\n   [{idx+1}/{len(all_options)}] {sub_text}")
+                # First, get list of all sub-surveys
+                if not safe_goto(page, PAGE_URL):
+                    print("Failed to load page, saving progress and exiting...")
+                    raise Exception("Network failure")
                 
-                # Check if already downloaded
-                safe_name = sub_text.replace("/", "_").replace(" ", "")
-                filepath = os.path.join(OUTPUT_FOLDER, f"Baner_{safe_name}.pdf")
-                if os.path.exists(filepath):
-                    print(f"   Already exists, skipping...")
+                if not select_location(page):
+                    print("Failed to select location.")
                     continue
                 
-                if process_single_subsurvey(page, survey_no, sub_value, sub_text):
-                    print(f"   Success!")
-                else:
-                    print(f"   Failed")
+                page.fill("#ContentPlaceHolder1_txtcsno", str(survey_no))
+                page.click("#ContentPlaceHolder1_btnsearchfind")
+                
+                try:
+                    page.wait_for_function(
+                        """() => {
+                            const el = document.querySelector('#ContentPlaceHolder1_ddlsurveyno');
+                            return el && el.options && el.options.length > 1;
+                        }""",
+                        timeout=15000
+                    )
+                except:
+                    print(f"   No results for {survey_no}")
+                    continue
                 
                 time.sleep(1)
+                
+                # Get all options
+                dropdown = page.locator("#ContentPlaceHolder1_ddlsurveyno")
+                options_count = dropdown.locator("option").count()
+                
+                all_options = []
+                for i in range(options_count):
+                    text = dropdown.locator("option").nth(i).text_content().strip()
+                    value = dropdown.locator("option").nth(i).get_attribute("value")
+                    if value and value != "--" and "निवडा" not in value:
+                        all_options.append({"text": text, "value": value})
+                
+                print(f"   Found {len(all_options)} sub-surveys")
+                
+                # Process each sub-survey with fresh page load
+                for idx, sub in enumerate(all_options):
+                    # Skip sub-surveys if resuming
+                    if resume_survey == survey_no and idx < resume_sub_idx:
+                        continue
+                    
+                    sub_text = sub['text']
+                    sub_value = sub['value']
+                    print(f"\n   [{idx+1}/{len(all_options)}] {sub_text}")
+                    
+                    # Save progress for each sub-survey
+                    save_progress(survey_no, idx)
+                    
+                    # Check if already downloaded
+                    safe_name = sub_text.replace("/", "_").replace(" ", "")
+                    filepath = os.path.join(OUTPUT_FOLDER, f"Baner_{safe_name}.pdf")
+                    if os.path.exists(filepath):
+                        print(f"   Already exists, skipping...")
+                        continue
+                    
+                    try:
+                        if process_single_subsurvey(page, survey_no, sub_value, sub_text):
+                            print(f"   Success!")
+                        else:
+                            print(f"   Failed")
+                    except Exception as e:
+                        error_msg = str(e).lower()
+                        if "net::err" in error_msg or "network" in error_msg:
+                            print(f"   Network error: {e}")
+                            print(f"   Progress saved. Run again to resume.")
+                            browser.close()
+                            return  # Exit, will resume from saved progress
+                        else:
+                            print(f"   Error: {e}")
+                    
+                    time.sleep(1)
+                
+                # Reset resume_sub_idx after first survey is processed
+                resume_sub_idx = 0
+                
+            except Exception as e:
+                error_msg = str(e).lower()
+                if "net::err" in error_msg or "network" in error_msg:
+                    print(f"Network error: {e}")
+                    print(f"Progress saved at survey {survey_no}. Run again to resume.")
+                    browser.close()
+                    return
+                else:
+                    print(f"Error processing survey {survey_no}: {e}")
+                    continue
         
-        print("\nComplete.")
+        # All done - clear progress file
+        clear_progress()
+        print("\nComplete!")
         browser.close()
 
 
